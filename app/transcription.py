@@ -1,4 +1,5 @@
 import glob
+import hashlib
 import json
 import os
 import tempfile
@@ -685,13 +686,7 @@ class Transcription:
         self._persist_pipeline_state(transcript)
 
         for i, (name, fn, enabled) in enumerate(stages):
-            current_status = (
-                transcript.pipeline_state["stages"]
-                .get(name, {})
-                .get("status", "pending")
-            )
-
-            if current_status == "completed":
+            if self._resume_completed_stage(transcript, name, enabled):
                 self.logger.info(
                     f"[PIPELINE] [{transcript.title}] [{name}] → skipped (already completed)"
                 )
@@ -719,11 +714,52 @@ class Transcription:
                 )
                 return
 
+        for name in ("correction", "summarization"):
+            transcript.pipeline_state["stages"][name].pop("result", None)
         transcript.pipeline_state["overall"] = "completed"
         transcript.pipeline_state["failed_stage"] = None
         self._persist_pipeline_state(transcript)
         transcript.status = "completed"
         self.logger.info(f"[PIPELINE] [{transcript.title}] → pipeline completed successfully")
+
+    @staticmethod
+    def _stage_input_digest(
+        transcript: Transcript, stage_name: str
+    ) -> Optional[str]:
+        text = transcript.outputs["raw"]
+        if stage_name == "summarization":
+            text = transcript.outputs.get("corrected_text", text)
+        if not isinstance(text, str):
+            return None
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _resume_completed_stage(
+        self, transcript: Transcript, stage_name: str, enabled: bool
+    ) -> bool:
+        stages = transcript.pipeline_state["stages"]
+        stage = stages[stage_name]
+        if stage.get("status") != "completed":
+            return False
+        if not enabled or stages["export"].get("status") == "completed":
+            return True
+        if stage_name not in ("correction", "summarization"):
+            return True
+
+        result = stage.get("result")
+        if not isinstance(result, dict):
+            return False
+        text = result.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return False
+        digest = self._stage_input_digest(transcript, stage_name)
+        if digest is None or result.get("input_sha256") != digest:
+            return False
+
+        if stage_name == "correction":
+            transcript.outputs["corrected_text"] = text
+        else:
+            transcript.summary = text
+        return True
 
     def _run_stage_with_retry(
         self,
@@ -798,6 +834,17 @@ class Transcription:
         entry: dict = {"status": status}
         if status == "completed":
             entry["completed_at"] = datetime.now(timezone.utc).isoformat()
+            if stage_name in ("correction", "summarization"):
+                entry["result"] = {
+                    "input_sha256": self._stage_input_digest(
+                        transcript, stage_name
+                    ),
+                    "text": (
+                        transcript.outputs.get("corrected_text")
+                        if stage_name == "correction"
+                        else transcript.summary
+                    ),
+                }
         if error:
             entry["error"] = error
         if attempts is not None:

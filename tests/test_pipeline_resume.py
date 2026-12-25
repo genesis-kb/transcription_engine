@@ -71,15 +71,21 @@ def failed_export(pipeline):
 
 @pytest.mark.parametrize("correct", [True, False])
 @pytest.mark.parametrize("summarize", [True, False])
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        (None, "Summary of Corrected Raw text"),
+        ("Supplied on retry", "Supplied on retry"),
+    ],
+)
 def test_resume_restores_text_files(
-    pipeline, failed_export, tmp_path, correct, summarize
+    pipeline, failed_export, tmp_path, correct, summarize, summary, expected
 ):
-    retry = pipeline(
-        2, correct=correct, summarize=summarize, summary="Source description"
-    )
+    retry = pipeline(2, correct=correct, summarize=summarize, summary=summary)
     resumed = retry.start()[0]
 
     assert resumed.status == "completed"
+    assert resumed.summary == expected
     assert resumed.pipeline_state["failed_stage"] is None
     assert resumed.metadata_file != failed_export.metadata_file
     retry.service.transcribe.assert_not_called()
@@ -94,8 +100,27 @@ def test_resume_restores_text_files(
     assert {f.name: f.read_text() for f in folder.glob("*.txt")} == {
         "talk_raw.txt": "Raw text",
         "talk_corrected.txt": "Corrected Raw text",
-        "talk_summary.txt": "Summary of Corrected Raw text",
+        "talk_summary.txt": expected,
     }
+
+
+def test_resume_keeps_supplied_summary_after_retranscription(
+    pipeline, failed_export
+):
+    Path(failed_export.outputs["transcription_service_output_file"]).unlink()
+    retry = pipeline(2, summary="Supplied on retry")
+
+    def transcribe(transcript):
+        transcript.outputs["raw"] = "Raw text"
+        transcript.summary = "Provider summary"
+
+    retry.service.transcribe.side_effect = transcribe
+    resumed = retry.start()[0]
+
+    assert resumed.status == "completed"
+    retry.service.transcribe.assert_called_once()
+    retry.summary_service.process.assert_not_called()
+    assert resumed.summary == "Supplied on retry"
 
 
 def test_resume_summarizes_previously_corrected_text(pipeline):

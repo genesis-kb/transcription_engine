@@ -312,7 +312,9 @@ class Transcription:
                 raise
             raise InvalidSourceError(f"{source.source_file}: {e}") from e
 
-    def _new_transcript_from_source(self, source: Source):
+    def _new_transcript_from_source(
+        self, source: Source, user_summary: Optional[str] = None
+    ):
         """Helper method to initialize a new Transcript from source"""
         metadata_file = None
         if source.preprocess:
@@ -334,6 +336,7 @@ class Transcription:
             source=source,
             test_mode=self.test_mode,
             metadata_file=metadata_file,
+            user_summary=user_summary,
         )
 
         # Update global tag dictionary with new transcript metadata
@@ -410,6 +413,9 @@ class Transcription:
         # as it is, every new metadata field needs to be passed to `Source`
         # I can assign directly after initialization like I do with `additional_resources`
         # but I'm not sure if it's the best way to do it.
+        user_summary = (
+            summary if isinstance(summary, str) and summary.strip() else None
+        )
         # Check if we already have metadata for this URL on disk.
         # If so, inject it directly and skip the yt_dlp network call.
         if youtube_metadata is None and not local:
@@ -471,13 +477,13 @@ class Transcription:
                 is_eligible = entry.date > cutoff_date if cutoff_date else True
                 if entry.media not in excluded_media and is_eligible:
                     transcription_sources["added"].append(entry.source_file)
-                    self._new_transcript_from_source(entry)
+                    self._new_transcript_from_source(entry, user_summary)
                 else:
                     transcription_sources["exist"].append(entry.source_file)
         elif source.type in ["audio", "video", "scraper"]:
             if source.media not in excluded_media:
                 transcription_sources["added"].append(source.source_file)
-                self._new_transcript_from_source(source)
+                self._new_transcript_from_source(source, user_summary)
                 self.logger.info(
                     f"Source added for transcription: {source.title}"
                 )
@@ -743,6 +749,10 @@ class Transcription:
         if stages["export"].get("status") == "completed":
             return True
         if stage_name not in ("correction", "summarization"):
+            return True
+
+        if stage_name == "summarization" and transcript.user_summary:
+            transcript.summary = transcript.user_summary
             return True
 
         result = stage.get("result")

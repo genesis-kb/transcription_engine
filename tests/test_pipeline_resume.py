@@ -17,13 +17,13 @@ def pipeline(tmp_path, monkeypatch):
     audio = tmp_path / "talk.mp3"
     audio.touch()
 
-    def create(run, raw="Raw text", summary=None):
+    def create(run, *, correct=True, summarize=True, summary=None):
         engine = Transcription(
             username="tester",
             asr_provider="whisper",
             llm_provider="gemma",
-            correct=True,
-            summarize=True,
+            correct=correct,
+            summarize=summarize,
             text_output=True,
             no_db=True,
         )
@@ -31,23 +31,30 @@ def pipeline(tmp_path, monkeypatch):
         engine.metadata_writer.add_timestamp = lambda name: f"{name}_{run}"
         engine.add_transcription_source(str(audio), summary=summary)
 
-        def load_raw(transcript):
-            transcript.outputs["raw"] = raw
+        def transcribe(transcript):
+            output = engine.metadata_writer.write_json(
+                data={"text": "Raw text", "segments": []},
+                file_path=transcript.output_path_with_title,
+                filename="whisperservice",
+            )
+            transcript.outputs["transcription_service_output_file"] = output
+            engine.service.finalize_transcript(transcript)
 
-        def correct(transcript):
+        def correct_text(transcript):
             text = transcript.outputs["raw"]
             transcript.outputs["corrected_text"] = f"Corrected {text}"
 
-        def summarize(transcript):
+        def summarize_text(transcript):
             text = transcript.outputs.get(
                 "corrected_text", transcript.outputs["raw"]
             )
             transcript.summary = f"Summary of {text}"
 
-        engine.service.transcribe = load_raw
-        engine._load_raw_transcript_from_disk = load_raw
-        engine.correction_service.process = Mock(side_effect=correct)
-        engine.summary_service.process = Mock(side_effect=summarize)
+        engine.service.transcribe = Mock(side_effect=transcribe)
+        if correct:
+            engine.correction_service.process = Mock(side_effect=correct_text)
+        if summarize:
+            engine.summary_service.process = Mock(side_effect=summarize_text)
         return engine
 
     return create
@@ -59,18 +66,27 @@ def failed_export(pipeline):
     first.export = Mock(side_effect=OSError("Disk full"))
     failed = first.start()[0]
     assert failed.pipeline_state["failed_stage"] == "export"
-    return Path(failed.metadata_file)
+    return failed
 
 
-def test_resume_restores_text_files(pipeline, failed_export, tmp_path):
-    retry = pipeline(2, summary="Source description")
+@pytest.mark.parametrize("correct", [True, False])
+@pytest.mark.parametrize("summarize", [True, False])
+def test_resume_restores_text_files(
+    pipeline, failed_export, tmp_path, correct, summarize
+):
+    retry = pipeline(
+        2, correct=correct, summarize=summarize, summary="Source description"
+    )
     resumed = retry.start()[0]
 
     assert resumed.status == "completed"
     assert resumed.pipeline_state["failed_stage"] is None
-    assert Path(resumed.metadata_file) != failed_export
-    retry.correction_service.process.assert_not_called()
-    retry.summary_service.process.assert_not_called()
+    assert resumed.metadata_file != failed_export.metadata_file
+    retry.service.transcribe.assert_not_called()
+    if correct:
+        retry.correction_service.process.assert_not_called()
+    if summarize:
+        retry.summary_service.process.assert_not_called()
     saved = json.loads(Path(resumed.metadata_file).read_text())
     for stage in ("correction", "summarization"):
         assert "result" not in saved["pipeline_state"]["stages"][stage]
@@ -99,12 +115,13 @@ def test_resume_summarizes_previously_corrected_text(pipeline):
 def test_resume_recomputes_missing_outputs(
     pipeline, failed_export, missing_correction
 ):
-    data = json.loads(failed_export.read_text())
+    metadata = Path(failed_export.metadata_file)
+    data = json.loads(metadata.read_text())
     stages = data["pipeline_state"]["stages"]
     if missing_correction:
         stages["correction"] = {"status": "completed"}
     stages["summarization"] = {"status": "completed"}
-    failed_export.write_text(json.dumps(data))
+    metadata.write_text(json.dumps(data))
 
     retry = pipeline(2)
     resumed = retry.start()[0]
@@ -115,10 +132,23 @@ def test_resume_recomputes_missing_outputs(
     assert resumed.summary == "Summary of Corrected Raw text"
 
 
-def test_resume_discards_outputs_for_changed_text(pipeline, failed_export):
-    retry = pipeline(2, raw="Updated text")
+@pytest.mark.parametrize(
+    ("enabled", "corrected", "summary"),
+    [
+        (True, "Corrected Updated text", "Summary of Corrected Updated text"),
+        (False, None, None),
+    ],
+)
+def test_resume_discards_outputs_for_changed_text(
+    pipeline, failed_export, enabled, corrected, summary
+):
+    output = Path(failed_export.outputs["transcription_service_output_file"])
+    output.write_text(json.dumps({"text": "Updated text", "segments": []}))
+    retry = pipeline(2, correct=enabled, summarize=enabled)
     resumed = retry.start()[0]
 
     assert resumed.status == "completed"
-    assert resumed.outputs["corrected_text"] == "Corrected Updated text"
-    assert resumed.summary == "Summary of Corrected Updated text"
+    retry.service.transcribe.assert_not_called()
+    assert resumed.outputs["raw"] == "Updated text"
+    assert resumed.outputs.get("corrected_text") == corrected
+    assert resumed.summary == summary

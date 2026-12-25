@@ -686,7 +686,7 @@ class Transcription:
         self._persist_pipeline_state(transcript)
 
         for i, (name, fn, enabled) in enumerate(stages):
-            if self._resume_completed_stage(transcript, name, enabled):
+            if self._resume_completed_stage(transcript, name):
                 self.logger.info(
                     f"[PIPELINE] [{transcript.title}] [{name}] → skipped (already completed)"
                 )
@@ -734,13 +734,13 @@ class Transcription:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     def _resume_completed_stage(
-        self, transcript: Transcript, stage_name: str, enabled: bool
+        self, transcript: Transcript, stage_name: str
     ) -> bool:
         stages = transcript.pipeline_state["stages"]
         stage = stages[stage_name]
         if stage.get("status") != "completed":
             return False
-        if not enabled or stages["export"].get("status") == "completed":
+        if stages["export"].get("status") == "completed":
             return True
         if stage_name not in ("correction", "summarization"):
             return True

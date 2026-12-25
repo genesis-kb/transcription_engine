@@ -112,11 +112,14 @@ class Output(TypedDict):
 
 
 class Transcript:
-    def __init__(self, source, test_mode=False, metadata_file=None):
+    def __init__(
+        self, source, test_mode=False, metadata_file=None, *, user_summary=None
+    ):
         self.status = (
             "queued"  # Can be "queued", "in_progress", "completed", or "failed"
         )
         self.source: Source = source
+        self.user_summary = user_summary
         self.metadata_file = metadata_file
         self.test_mode = test_mode
         self.logger = logging.get_logger()

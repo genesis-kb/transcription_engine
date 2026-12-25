@@ -1,4 +1,5 @@
 import glob
+import hashlib
 import json
 import os
 import tempfile
@@ -311,7 +312,9 @@ class Transcription:
                 raise
             raise InvalidSourceError(f"{source.source_file}: {e}") from e
 
-    def _new_transcript_from_source(self, source: Source):
+    def _new_transcript_from_source(
+        self, source: Source, user_summary: Optional[str] = None
+    ):
         """Helper method to initialize a new Transcript from source"""
         metadata_file = None
         if source.preprocess:
@@ -333,6 +336,7 @@ class Transcription:
             source=source,
             test_mode=self.test_mode,
             metadata_file=metadata_file,
+            user_summary=user_summary,
         )
 
         # Update global tag dictionary with new transcript metadata
@@ -409,6 +413,9 @@ class Transcription:
         # as it is, every new metadata field needs to be passed to `Source`
         # I can assign directly after initialization like I do with `additional_resources`
         # but I'm not sure if it's the best way to do it.
+        user_summary = (
+            summary if isinstance(summary, str) and summary.strip() else None
+        )
         # Check if we already have metadata for this URL on disk.
         # If so, inject it directly and skip the yt_dlp network call.
         if youtube_metadata is None and not local:
@@ -470,13 +477,13 @@ class Transcription:
                 is_eligible = entry.date > cutoff_date if cutoff_date else True
                 if entry.media not in excluded_media and is_eligible:
                     transcription_sources["added"].append(entry.source_file)
-                    self._new_transcript_from_source(entry)
+                    self._new_transcript_from_source(entry, user_summary)
                 else:
                     transcription_sources["exist"].append(entry.source_file)
         elif source.type in ["audio", "video", "scraper"]:
             if source.media not in excluded_media:
                 transcription_sources["added"].append(source.source_file)
-                self._new_transcript_from_source(source)
+                self._new_transcript_from_source(source, user_summary)
                 self.logger.info(
                     f"Source added for transcription: {source.title}"
                 )
@@ -665,14 +672,16 @@ class Transcription:
         # Load any state persisted from a previous run FIRST so that saved
         # "completed" stages are not overwritten by the pending initialisation below.
         self._load_existing_pipeline_state(transcript)
+        saved_stages = transcript.pipeline_state["stages"]
+        resuming = bool(saved_stages) and (
+            saved_stages.get("export", {}).get("status") != "completed"
+        )
 
         # If transcription was already completed in a previous run, load the
         # raw transcript text from disk so downstream stages (correction,
         # summarization) have actual content to work with.
         transcription_done = (
-            transcript.pipeline_state["stages"]
-            .get("transcription", {})
-            .get("status") == "completed"
+            saved_stages.get("transcription", {}).get("status") == "completed"
         )
         if transcription_done:
             self._load_raw_transcript_from_disk(transcript)
@@ -685,13 +694,12 @@ class Transcription:
         self._persist_pipeline_state(transcript)
 
         for i, (name, fn, enabled) in enumerate(stages):
-            current_status = (
-                transcript.pipeline_state["stages"]
-                .get(name, {})
-                .get("status", "pending")
-            )
+            if name == "summarization" and resuming and transcript.user_summary:
+                transcript.summary = transcript.user_summary
+                self._update_stage_state(transcript, name, "completed")
+                continue
 
-            if current_status == "completed":
+            if self._resume_completed_stage(transcript, name):
                 self.logger.info(
                     f"[PIPELINE] [{transcript.title}] [{name}] → skipped (already completed)"
                 )
@@ -719,11 +727,52 @@ class Transcription:
                 )
                 return
 
+        for name in ("correction", "summarization"):
+            transcript.pipeline_state["stages"][name].pop("result", None)
         transcript.pipeline_state["overall"] = "completed"
         transcript.pipeline_state["failed_stage"] = None
         self._persist_pipeline_state(transcript)
         transcript.status = "completed"
         self.logger.info(f"[PIPELINE] [{transcript.title}] → pipeline completed successfully")
+
+    @staticmethod
+    def _stage_input_digest(
+        transcript: Transcript, stage_name: str
+    ) -> Optional[str]:
+        text = transcript.outputs["raw"]
+        if stage_name == "summarization":
+            text = transcript.outputs.get("corrected_text", text)
+        if not isinstance(text, str):
+            return None
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _resume_completed_stage(
+        self, transcript: Transcript, stage_name: str
+    ) -> bool:
+        stages = transcript.pipeline_state["stages"]
+        stage = stages[stage_name]
+        if stage.get("status") != "completed":
+            return False
+        if stages["export"].get("status") == "completed":
+            return True
+        if stage_name not in ("correction", "summarization"):
+            return True
+
+        result = stage.get("result")
+        if not isinstance(result, dict):
+            return False
+        text = result.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return False
+        digest = self._stage_input_digest(transcript, stage_name)
+        if digest is None or result.get("input_sha256") != digest:
+            return False
+
+        if stage_name == "correction":
+            transcript.outputs["corrected_text"] = text
+        else:
+            transcript.summary = text
+        return True
 
     def _run_stage_with_retry(
         self,
@@ -798,6 +847,17 @@ class Transcription:
         entry: dict = {"status": status}
         if status == "completed":
             entry["completed_at"] = datetime.now(timezone.utc).isoformat()
+            if stage_name in ("correction", "summarization"):
+                entry["result"] = {
+                    "input_sha256": self._stage_input_digest(
+                        transcript, stage_name
+                    ),
+                    "text": (
+                        transcript.outputs.get("corrected_text")
+                        if stage_name == "correction"
+                        else transcript.summary
+                    ),
+                }
         if error:
             entry["error"] = error
         if attempts is not None:

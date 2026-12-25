@@ -672,14 +672,16 @@ class Transcription:
         # Load any state persisted from a previous run FIRST so that saved
         # "completed" stages are not overwritten by the pending initialisation below.
         self._load_existing_pipeline_state(transcript)
+        saved_stages = transcript.pipeline_state["stages"]
+        resuming = bool(saved_stages) and (
+            saved_stages.get("export", {}).get("status") != "completed"
+        )
 
         # If transcription was already completed in a previous run, load the
         # raw transcript text from disk so downstream stages (correction,
         # summarization) have actual content to work with.
         transcription_done = (
-            transcript.pipeline_state["stages"]
-            .get("transcription", {})
-            .get("status") == "completed"
+            saved_stages.get("transcription", {}).get("status") == "completed"
         )
         if transcription_done:
             self._load_raw_transcript_from_disk(transcript)
@@ -692,6 +694,11 @@ class Transcription:
         self._persist_pipeline_state(transcript)
 
         for i, (name, fn, enabled) in enumerate(stages):
+            if name == "summarization" and resuming and transcript.user_summary:
+                transcript.summary = transcript.user_summary
+                self._update_stage_state(transcript, name, "completed")
+                continue
+
             if self._resume_completed_stage(transcript, name):
                 self.logger.info(
                     f"[PIPELINE] [{transcript.title}] [{name}] → skipped (already completed)"
@@ -749,10 +756,6 @@ class Transcription:
         if stages["export"].get("status") == "completed":
             return True
         if stage_name not in ("correction", "summarization"):
-            return True
-
-        if stage_name == "summarization" and transcript.user_summary:
-            transcript.summary = transcript.user_summary
             return True
 
         result = stage.get("result")

@@ -123,6 +123,41 @@ def test_resume_keeps_supplied_summary_after_retranscription(
     assert resumed.summary == "Supplied on retry"
 
 
+@pytest.mark.parametrize("status", ["completed", "failed", "skipped"])
+def test_resume_checkpoints_supplied_summary(pipeline, tmp_path, status):
+    first = pipeline(1, summarize=status != "skipped")
+    if status == "failed":
+        first.summary_service.process.side_effect = TimeoutError()
+    first.export = Mock(side_effect=OSError("Disk full"))
+    failed = first.start()[0]
+    assert failed.pipeline_state["stages"]["summarization"]["status"] == status
+
+    retry = pipeline(2, summary="Supplied on retry")
+    retry.export = Mock(side_effect=OSError("Disk full"))
+    failed_again = retry.start()[0]
+    assert failed_again.pipeline_state["failed_stage"] == "export"
+    retry.summary_service.process.assert_not_called()
+    assert failed_again.summary == "Supplied on retry"
+
+    final = pipeline(3)
+    resumed = final.start()[0]
+
+    assert resumed.status == "completed"
+    final.summary_service.process.assert_not_called()
+    assert resumed.summary == "Supplied on retry"
+    output = tmp_path / "local_models" / "misc" / "talk_summary.txt"
+    assert output.read_text() == "Supplied on retry"
+
+
+def test_fresh_run_generates_summary_when_enabled(pipeline):
+    first = pipeline(1, summary="Source description")
+    completed = first.start()[0]
+
+    assert completed.status == "completed"
+    first.summary_service.process.assert_called_once()
+    assert completed.summary == "Summary of Corrected Raw text"
+
+
 def test_resume_summarizes_previously_corrected_text(pipeline):
     first = pipeline(1)
     first.summary_service.process.side_effect = TimeoutError()

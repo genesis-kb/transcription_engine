@@ -143,13 +143,13 @@ class GlobalTagManager:
 
     def _update_speaker_context(self, speaker: str):
         """Update speaker information in the global context"""
-        speaker_context = self.tag_dict["speaker_context"]
-        if speaker not in speaker_context["common_speakers"]:
-            speaker_context["common_speakers"].append(speaker)
-            if len(speaker_context["common_speakers"]) > 50:
-                speaker_context["common_speakers"] = speaker_context[
-                    "common_speakers"
-                ][-50:]
+        speakers = self.tag_dict["speaker_context"]["common_speakers"]
+        # Keep the order in which speakers were last seen, so the prompt can
+        # list them newest first and the cap drops the least recent ones.
+        if speaker in speakers:
+            speakers.remove(speaker)
+        speakers.append(speaker)
+        del speakers[:-50]
 
     def _update_category_frequency(self, category: str):
         """Track category frequencies"""
@@ -219,8 +219,7 @@ class GlobalTagManager:
 
         for tag in tags:
             if tag and len(tag) > 2 and (
-                tag[0].isupper()
-                or "core" in tag.lower()
+                "core" in tag.lower()
                 or "lightning" in tag.lower()
                 or any(
                     pattern in tag.lower()
@@ -315,10 +314,19 @@ class GlobalTagManager:
         return {
             "frequent_tags": [tag for tag, _ in frequent_tags],
             "tag_variations": self._get_tag_variations(),
-            "technical_terms": self.tag_dict.get("technical_terms", []),
-            "project_names": self.tag_dict.get("project_names", []),
-            "common_speakers": self.tag_dict.get("speaker_context", {}).get(
-                "common_speakers", []
+            "technical_terms": self._rank_by_frequency(
+                self.tag_dict.get("technical_terms", [])
+            ),
+            "project_names": self._rank_by_frequency(
+                self.tag_dict.get("project_names", [])
+            ),
+            # Newest first: the list keeps the last 50 speakers seen.
+            "common_speakers": list(
+                reversed(
+                    self.tag_dict.get("speaker_context", {}).get(
+                        "common_speakers", []
+                    )
+                )
             )[:20],
             "common_categories": [cat for cat, _ in common_categories],
             "expertise_areas": self.tag_dict.get("speaker_context", {}).get(
@@ -327,6 +335,20 @@ class GlobalTagManager:
             "domain_context": self._build_domain_context(),
             "video_count": self.tag_dict.get("video_count", 0),
         }
+
+    def _rank_by_frequency(self, terms: list[str]) -> list[str]:
+        """Most frequent tag first; among equal counts, the newest first.
+
+        The lists grow in the order terms were first seen, so the correction
+        prompt, which takes the first N, would otherwise only ever get the
+        oldest terms.
+        """
+        tags = self.tag_dict.get("tags", {})
+        return sorted(
+            reversed(terms),
+            key=lambda term: tags.get(term.lower(), {}).get("frequency", 0),
+            reverse=True,
+        )
 
     def _get_tag_variations(self) -> dict[str, list[str]]:
         """Get mapping of tags to their variations"""

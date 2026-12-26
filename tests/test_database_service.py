@@ -37,23 +37,30 @@ def db(monkeypatch):
     """A DatabaseService bound to a throwaway schema, plus a session factory."""
     schema = f"test_{uuid.uuid4().hex[:12]}"
     admin = create_engine(TEST_DATABASE_URL)
-    with admin.begin() as conn:
-        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-    engine = create_engine(
-        TEST_DATABASE_URL, connect_args={"options": f"-csearch_path={schema}"}
-    )
-    Base.metadata.create_all(engine)
-    session_factory = sessionmaker(bind=engine)
-    # app.config can load DATABASE_URL from .env. Setting the engine here
-    # means the app never reads it during the test.
-    monkeypatch.setattr(database, "_engine", engine)
-    monkeypatch.setattr(database, "_SessionLocal", session_factory)
+    engine = None
+    schema_created = False
     try:
+        with admin.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        schema_created = True
+        engine = create_engine(
+            TEST_DATABASE_URL,
+            connect_args={"options": f"-csearch_path={schema}"},
+        )
+        Base.metadata.create_all(engine)
+        session_factory = sessionmaker(bind=engine)
+        # app.config can load DATABASE_URL from .env. Setting the engine here
+        # means the app never reads it during the test.
+        monkeypatch.setattr(database, "_engine", engine)
+        monkeypatch.setattr(database, "_SessionLocal", session_factory)
         yield DatabaseService(), session_factory
     finally:
-        engine.dispose()
-        with admin.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        # Also runs if setup fails, so no schema is left behind.
+        if engine is not None:
+            engine.dispose()
+        if schema_created:
+            with admin.begin() as conn:
+                conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
 
 

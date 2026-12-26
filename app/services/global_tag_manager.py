@@ -143,13 +143,13 @@ class GlobalTagManager:
 
     def _update_speaker_context(self, speaker: str):
         """Update speaker information in the global context"""
-        speaker_context = self.tag_dict["speaker_context"]
-        if speaker not in speaker_context["common_speakers"]:
-            speaker_context["common_speakers"].append(speaker)
-            if len(speaker_context["common_speakers"]) > 50:
-                speaker_context["common_speakers"] = speaker_context[
-                    "common_speakers"
-                ][-50:]
+        speakers = self.tag_dict["speaker_context"]["common_speakers"]
+        # Keep the order in which speakers were last seen, so the prompt can
+        # list them newest first and the cap drops the least recent ones.
+        if speaker in speakers:
+            speakers.remove(speaker)
+        speakers.append(speaker)
+        del speakers[:-50]
 
     def _update_category_frequency(self, category: str):
         """Track category frequencies"""

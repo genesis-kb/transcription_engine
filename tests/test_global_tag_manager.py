@@ -62,3 +62,14 @@ def test_newest_speakers_come_first(manager):
 
     assert speakers[0] == "Speaker 11"
     assert "Speaker 11" in speakers[:10]
+
+
+def test_a_returning_speaker_moves_to_the_front(manager):
+    for i in range(60):
+        manager.update_from_transcript(_transcript([], speakers=[f"Speaker {i}"]))
+    manager.update_from_transcript(_transcript([], speakers=["Speaker 10"]))
+
+    speakers = manager.get_correction_context()["common_speakers"]
+
+    assert speakers[0] == "Speaker 10"
+    assert len(manager.tag_dict["speaker_context"]["common_speakers"]) == 50
